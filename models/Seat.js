@@ -31,6 +31,18 @@ const Seat = {
     return normalize(rows[0]);
   },
 
+  async findByBranchAndNumber(libraryId, branchId, seatNumber) {
+    const libId = toIntId(libraryId);
+    const brId = toIntId(branchId);
+    const num = Number(seatNumber);
+    if (!libId || !brId || !Number.isInteger(num) || num < 1) return null;
+    const rows = await query(
+      'SELECT * FROM seats WHERE library_id = ? AND branch_id = ? AND seat_number = ? LIMIT 1',
+      [libId, brId, num]
+    );
+    return normalize(rows[0]);
+  },
+
   async findByBranch(libraryId, branchId) {
     const libId = toIntId(libraryId);
     const brId = toIntId(branchId);

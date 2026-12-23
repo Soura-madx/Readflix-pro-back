@@ -35,13 +35,14 @@ router.get(
           non_reserved_count: 0,
           expiring_or_due: 0,
           demo_count: 0,
+          pending_count: pendingCount
         },
       });
     }
 
     const [seats, activeStudents] = await Promise.all([
       Seat.findByBranch(req.libraryId, branchId),
-      Student.find({ library_id: req.libraryId, branch_id: branchId, status: 'active' }),
+      Student.find({ library_id: req.libraryId, branch_id: branchId, status: 'occupying' })
     ]);
 
     const bySeat = new Map();
@@ -72,13 +73,17 @@ router.get(
     } else if (filter === 'demo') {
       seatStates = seatStates.filter((s) => s.students.some((x) => x.is_demo));
       filteredNonReserved = filteredNonReserved.filter((x) => x.is_demo);
-    }
+    } else if (filter === 'pending') {
+  seatStates = seatStates.filter((s) => s.students.some((x) => x.status === 'pending'));
+  filteredNonReserved = filteredNonReserved.filter((x) => x.status === 'pending');
+}
 
     const expiringOrDue = activeStudents.filter((s) => {
       const { color_status } = expiryInfo(s.expiry_date);
       return color_status === 'expiring' || color_status === 'expired';
     }).length;
-    const demoCount = activeStudents.filter((s) => s.is_demo).length;
+   const pendingCount = activeStudents.filter((s) => s.status === 'pending').length;
+const demoCount = activeStudents.filter((s) => s.is_demo).length;
 
     res.json({
       seats: seatStates,

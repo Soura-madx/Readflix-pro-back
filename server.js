@@ -48,6 +48,7 @@ app.use('/api/students', require('./routes/students'));
 app.use('/api/payments', require('./routes/payments'));
 app.use('/api/library', require('./routes/library'));
 app.use('/api/whatsapp', require('./routes/whatsapp'));
+app.use('/api/enquiries', require('./routes/enquiries'));
 
 app.use((err, req, res, _next) => {
   console.error(err);
