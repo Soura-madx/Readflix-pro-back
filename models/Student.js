@@ -120,6 +120,17 @@ const Student = {
     return rows.map(normalize);
   },
 
+  // Branch ke andar kisi physical seat_number (e.g. 39) par active/pending students
+  async findByBranchAndSeatNumberActive(branchId, seatNumber) {
+    const brId = toIntId(branchId);
+    const num = Number(seatNumber);
+    if (!brId || !Number.isInteger(num) || num < 1) return [];
+    const rows = await query(
+      "SELECT * FROM students WHERE branch_id = ? AND seat_number = ? AND status IN ('active', 'pending') ORDER BY start_hour ASC, id ASC",
+      [brId, num]
+    );
+    return rows.map(normalize);
+  },
   async countActiveBySeatIds(seatIds) {
     const cleanIds = (seatIds || []).map(toIntId).filter(Boolean);
     if (cleanIds.length === 0) return 0;

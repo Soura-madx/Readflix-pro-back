@@ -32,33 +32,37 @@ function formatHourShort(h) {
 }
 
 function formatShiftSummary(student) {
-  const blocks = Array.isArray(student.shift_blocks) && student.shift_blocks.length > 0
-    ? student.shift_blocks
-    : [{ start_hour: student.start_hour, duration_hours: student.duration_hours || 12 }];
+  const blocks =
+    Array.isArray(student.shift_blocks) && student.shift_blocks.length > 0
+      ? student.shift_blocks
+      : [{ start_hour: student.start_hour, duration_hours: student.duration_hours || 12 }];
 
   const totalDur = blocks.reduce((s, b) => s + Number(b.duration_hours || 0), 0);
   if (totalDur >= 24) return '24h Full Day';
 
   const parts = blocks.map(
-    (b) => `${formatHourShort(b.start_hour)}–${formatHourShort(Number(b.start_hour || 0) + Number(b.duration_hours || 0))}`
+    (b) =>
+      `${formatHourShort(b.start_hour)}–${formatHourShort(
+        Number(b.start_hour || 0) + Number(b.duration_hours || 0)
+      )}`
   );
   return `${parts.join(', ')} (${totalDur}h)`;
 }
 
-async function resolveSeat({ libraryId, branchId, seat_id, seat_number }) {
-  if (seat_id && isValidId(seat_id)) {
-    return Seat.findByIdAndLibrary(seat_id, libraryId);
-  }
-  if (seat_number !== undefined && seat_number !== null && seat_number !== '') {
-    let targetBranchId = branchId && isValidId(branchId) ? String(branchId) : null;
-    if (!targetBranchId) {
-      const def = await Branch.findDefault(libraryId);
-      targetBranchId = def?.id || null;
+function parsePhysicalSeatNumber(body, fallbackSeatDoc) {
+  const raw =
+    body.physical_seat_number !== undefined && body.physical_seat_number !== ''
+      ? body.physical_seat_number
+      : body.seat_number;
+
+  if (raw !== undefined && raw !== null && raw !== '') {
+    const num = Number(raw);
+    if (!Number.isInteger(num) || num < 1 || num > 9999) {
+      throw Object.assign(new Error('Invalid physical seat_number'), { status: 400 });
     }
-    if (!targetBranchId) return null;
-    return Seat.findByBranchAndNumber(libraryId, targetBranchId, seat_number);
+    return num;
   }
-  return null;
+  return fallbackSeatDoc ? Number(fallbackSeatDoc.seat_number) : null;
 }
 
 async function trySendReceipt({
@@ -153,7 +157,7 @@ router.get(
   })
 );
 
-// Assign new student (paid OR pending trial-before-fee; supports split shift_blocks & direct seat_number)
+// Assign new student (seat_id locks quota 1..10, seat_number stores physical seat e.g. 39)
 router.post(
   '/',
   requirePermission('can_assign_student'),
@@ -162,7 +166,6 @@ router.post(
       branch_id,
       seat_type = 'reserved',
       seat_id,
-      seat_number,
       name,
       phone,
       email = '',
@@ -204,17 +207,33 @@ router.post(
 
     let branchId = branch_id && isValidId(branch_id) ? String(branch_id) : null;
     let seatDoc = null;
+    let physicalSeatNumber = null;
 
     if (seat_type === 'reserved') {
-      seatDoc = await resolveSeat({ libraryId: req.libraryId, branchId, seat_id, seat_number });
+      if (!seat_id || !isValidId(seat_id)) {
+        return res.status(400).json({ message: 'Please select a reserved seat_id from the quota list' });
+      }
+      seatDoc = await Seat.findByIdAndLibrary(seat_id, req.libraryId);
       if (!seatDoc) {
-        return res.status(404).json({ message: 'Please select a valid seat_id or seat_number' });
+        return res.status(404).json({ message: 'Reserved quota seat not found' });
       }
       branchId = seatDoc.branch_id;
+      physicalSeatNumber = parsePhysicalSeatNumber(req.body, seatDoc);
 
-      const existing = await Student.findBySeatActive(seatDoc.id);
-      if (hasSlotConflict(existing, shift.start_hour, shift.duration_hours, null, shift.shift_blocks)) {
-        return res.status(400).json({ message: 'Selected seat/time slot overlaps with an existing student' });
+      // 1) Quota lock check (seat_id)
+      const quotaOccupants = await Student.findBySeatActive(seatDoc.id);
+      if (hasSlotConflict(quotaOccupants, shift.start_hour, shift.duration_hours, null, shift.shift_blocks)) {
+        return res.status(400).json({ message: 'Selected reserved quota slot overlaps with an existing student' });
+      }
+
+      // 2) Physical seat number conflict check (e.g. Seat #39)
+      if (physicalSeatNumber !== null) {
+        const seatOccupants = await Student.findByBranchAndSeatNumberActive(branchId, physicalSeatNumber);
+        if (hasSlotConflict(seatOccupants, shift.start_hour, shift.duration_hours, null, shift.shift_blocks)) {
+          return res.status(400).json({
+            message: `Seat #${physicalSeatNumber} overlaps with an existing student in this time slot`,
+          });
+        }
       }
     } else if (!branchId) {
       const def = await Branch.findDefault(req.libraryId);
@@ -233,7 +252,7 @@ router.post(
       branch_id: branchId,
       seat_type,
       seat_id: seatDoc ? seatDoc.id : null,
-      seat_number: seatDoc ? seatDoc.seat_number : null,
+      seat_number: seat_type === 'reserved' ? physicalSeatNumber : null,
       name: cleanName,
       phone: safePhone,
       email: String(email || '').trim(),
@@ -320,7 +339,7 @@ router.post(
   })
 );
 
-// Owner approves pending student after receiving fee (join_date stays unchanged!)
+// Owner approves pending student after receiving fee (join_date stays unchanged)
 router.post(
   '/:id/approve-payment',
   requirePermission('can_renew_fee'),
@@ -350,7 +369,6 @@ router.post(
     const totalCollected = safeFee + safeRegFee;
     const safeMode = sanitizeMode(payment_mode);
 
-    // Keep original join_date! Set expiry_date from join_date + months unless explicitly provided
     let nextExpiry = expiry_date ? new Date(expiry_date) : new Date(student.join_date);
     if (!expiry_date) {
       nextExpiry.setMonth(nextExpiry.getMonth() + safeMonths);
@@ -509,7 +527,7 @@ router.post(
   })
 );
 
-// Reopen = FRESH New Admission (supports paid or pending, split shift_blocks, direct seat_number)
+// Reopen = FRESH New Admission (supports paid or pending, split shift_blocks, seat_id quota lock + physical seat_number)
 router.post(
   '/:id/reopen',
   requirePermission('can_reopen_student'),
@@ -527,7 +545,6 @@ router.post(
       branch_id,
       seat_type = 'reserved',
       seat_id,
-      seat_number,
       name,
       phone,
       email,
@@ -555,23 +572,34 @@ router.post(
     const safeMode = sanitizeMode(payment_mode);
 
     let seatDoc = null;
+    let physicalSeatNumber = null;
     let targetBranchId = branch_id && isValidId(branch_id) ? String(branch_id) : student.branch_id;
 
     if (seat_type === 'reserved') {
-      seatDoc = await resolveSeat({
-        libraryId: req.libraryId,
-        branchId: targetBranchId,
-        seat_id,
-        seat_number,
-      });
+      if (!seat_id || !isValidId(seat_id)) {
+        return res.status(400).json({ message: 'Please select a reserved seat_id from the quota list' });
+      }
+      seatDoc = await Seat.findByIdAndLibrary(seat_id, req.libraryId);
       if (!seatDoc) {
-        return res.status(404).json({ message: 'Please select a valid seat_id or seat_number to reopen' });
+        return res.status(404).json({ message: 'Reserved quota seat not found' });
       }
       targetBranchId = seatDoc.branch_id;
+      physicalSeatNumber = parsePhysicalSeatNumber(req.body, seatDoc);
 
-      const existing = await Student.findBySeatActive(seatDoc.id);
-      if (hasSlotConflict(existing, shift.start_hour, shift.duration_hours, student.id, shift.shift_blocks)) {
-        return res.status(400).json({ message: 'Selected seat/time slot is already occupied' });
+      // 1) Quota lock check (seat_id)
+      const quotaOccupants = await Student.findBySeatActive(seatDoc.id);
+      if (hasSlotConflict(quotaOccupants, shift.start_hour, shift.duration_hours, student.id, shift.shift_blocks)) {
+        return res.status(400).json({ message: 'Selected reserved quota slot is already occupied' });
+      }
+
+      // 2) Physical seat number conflict check (e.g. Seat #39)
+      if (physicalSeatNumber !== null) {
+        const seatOccupants = await Student.findByBranchAndSeatNumberActive(targetBranchId, physicalSeatNumber);
+        if (hasSlotConflict(seatOccupants, shift.start_hour, shift.duration_hours, student.id, shift.shift_blocks)) {
+          return res.status(400).json({
+            message: `Seat #${physicalSeatNumber} overlaps with an existing student in this time slot`,
+          });
+        }
       }
     }
 
@@ -582,7 +610,7 @@ router.post(
       branch_id: targetBranchId,
       seat_type,
       seat_id: seatDoc ? seatDoc.id : null,
-      seat_number: seatDoc ? seatDoc.seat_number : null,
+      seat_number: seat_type === 'reserved' ? physicalSeatNumber : null,
       name: name !== undefined ? String(name).trim() : student.name,
       phone: phone !== undefined ? cleanPhone10(phone) : student.phone,
       email: email !== undefined ? String(email).trim() : student.email,
