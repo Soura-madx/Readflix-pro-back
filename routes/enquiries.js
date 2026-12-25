@@ -101,4 +101,20 @@ router.put(
   })
 );
 
+// Public Instagram/bio lead endpoint (no auth required)
+router.post('/public', async (req, res) => {
+  try {
+    const { name, phone, libraryName, city } = req.body;
+    if (!name || !phone) {
+      return res.status(400).json({ message: 'Name and phone are required' });
+    }
+    console.log('[PUBLIC-ENQUIRY]', { name, phone, libraryName, city });
+    // TODO: Apne Enquiry model / MySQL table ke schema ke hisaab se insert query yahan lagao
+    return res.status(201).json({ ok: true });
+  } catch (err) {
+    console.error('[PUBLIC-ENQUIRY ERROR]', err);
+    return res.status(500).json({ message: 'Failed to save enquiry' });
+  }
+});
+
 module.exports = router;
