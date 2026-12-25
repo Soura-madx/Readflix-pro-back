@@ -52,7 +52,7 @@ app.use('/api/whatsapp', require('./routes/whatsapp'));
 app.use('/api/enquiries', require('./routes/enquiries'));
 
 // --- React Frontend Static Serve ---
-const distPath = path.join(__dirname, 'dist');
+const distPath = path.join(__dirname, 'client_build');
 app.use(express.static(distPath));
 
 // Saare non-API GET routes ko React index.html par bhejo (Express 4 & 5 safe)
