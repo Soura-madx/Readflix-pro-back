@@ -694,39 +694,7 @@ router.post(
   })
 );
 
-// Approve Pending Payment
-router.post('/:id/approve', async (req, res) => {
-  try {
-    const studentId = req.params.id;
-    const { amount, payment_mode } = req.body;
 
-    // 1. Update student payment_status to 'paid' and status to 'active'
-    const [result] = await db.query(
-      `UPDATE students 
-       SET payment_status = 'paid', 
-           status = 'active', 
-           pending_started_at = NULL, 
-           pending_days = 0
-       WHERE id = ?`,
-      [studentId]
-    );
 
-    if (result.affectedRows === 0) {
-      return res.status(404).json({ message: 'Student not found' });
-    }
-
-    // 2. Fetch updated student
-    const [rows] = await db.query(`SELECT * FROM students WHERE id = ?`, [studentId]);
-    const student = rows[0];
-
-    res.json({
-      message: 'Payment approved successfully',
-      student,
-    });
-  } catch (err) {
-    console.error('Approve error:', err);
-    res.status(500).json({ message: err.message || 'Server error' });
-  }
-});
 
 module.exports = router;
