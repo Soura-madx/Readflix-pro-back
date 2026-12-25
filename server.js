@@ -1,4 +1,5 @@
 require('dotenv').config();
+const path = require('path');
 const express = require('express');
 const cors = require('cors');
 const connectDB = require('./config/db');
@@ -49,6 +50,15 @@ app.use('/api/payments', require('./routes/payments'));
 app.use('/api/library', require('./routes/library'));
 app.use('/api/whatsapp', require('./routes/whatsapp'));
 app.use('/api/enquiries', require('./routes/enquiries'));
+
+// --- React Frontend Static Serve ---
+const distPath = path.join(__dirname, 'dist');
+app.use(express.static(distPath));
+
+// Saare non-API GET routes ko React index.html par bhejo (Express 4 & 5 safe)
+app.get(/^(?!\/api).*/, (req, res) => {
+  res.sendFile(path.join(distPath, 'index.html'));
+});
 
 app.use((err, req, res, _next) => {
   console.error(err);
