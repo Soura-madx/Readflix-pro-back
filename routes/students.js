@@ -196,7 +196,8 @@ router.post(
       return res.status(403).json({ message: 'Non-reserved seat mode is not enabled on this plan' });
     }
 
-    const isPending = admission_mode === 'pending';
+    const isOwner = req.user.role === 'owner';
+    const isPending = !isOwner || admission_mode === 'pending';
     const shift = normalizeShiftBlocks(shift_blocks, start_hour, duration_hours);
     const safeMonths = Math.max(1, Math.min(24, Math.floor(Number(plan_months) || 1)));
     const safeFee = Math.max(0, Number(fee_amount) || 0);
@@ -262,7 +263,7 @@ router.post(
       shift_blocks: shift.shift_blocks,
       plan_months: safeMonths,
       fee_amount: safeFee,
-      is_demo: isPending ? false : Boolean(is_demo),
+      is_demo: isPending ? false : (isOwner && !isPending && Boolean(is_demo)),
       join_date: joinDt,
       expiry_date: expDt,
       status: isPending ? 'pending' : 'active',
@@ -344,6 +345,9 @@ router.post(
   '/:id/approve-payment',
   requirePermission('can_renew_fee'),
   asyncHandler(async (req, res) => {
+    if (req.user.role !== 'owner') {
+      return res.status(403).json({ message: 'Only the owner can approve pending payments.' });
+    }
     if (!isValidId(req.params.id)) {
       return res.status(400).json({ message: 'Invalid student ID' });
     }
@@ -564,7 +568,8 @@ router.post(
       expiry_date,
     } = req.body;
 
-    const isPending = admission_mode === 'pending';
+    const isOwner = req.user.role === 'owner';
+    const isPending = !isOwner || admission_mode === 'pending';
     const shift = normalizeShiftBlocks(shift_blocks, start_hour, duration_hours);
     const safeMonths = Math.max(1, Math.min(24, Math.floor(Number(plan_months) || 1)));
     const safeFee = Math.max(0, Number(fee_amount) || 0);
@@ -695,7 +700,10 @@ router.post(
 );
 
 
-// 1. Renew Membership (extends expiry_date, records payment & sends WA receipt)
+
+
+
+// Renew Membership (extends expiry_date, records payment & sends WA receipt)
 router.post(
   '/:id/renew',
   requirePermission('can_renew_fee'),
@@ -726,7 +734,6 @@ router.post(
     const cleanOffer = String(offer_label || '').trim().slice(0, 100);
     const cleanDiscount = Math.max(0, Number(discount_amount) || 0);
 
-    // Agar current expiry future mein hai to wahi se extend karo, warna aaj se
     const now = new Date();
     const baseDate =
       student.expiry_date && new Date(student.expiry_date) > now
@@ -811,7 +818,7 @@ router.post(
   })
 );
 
-// 2. Change / Split Shift Timing (with slot conflict checks)
+// Change / Split Shift Timing
 router.post(
   '/:id/change-shift',
   requirePermission('can_assign_student'),
@@ -850,13 +857,11 @@ router.post(
 
       physicalSeatNumber = parsePhysicalSeatNumber(req.body, seatDoc);
 
-      // 1) Quota slot conflict check (exclude current student)
       const quotaOccupants = await Student.findBySeatActive(seatDoc.id);
       if (hasSlotConflict(quotaOccupants, shift.start_hour, shift.duration_hours, student.id, shift.shift_blocks)) {
         return res.status(400).json({ message: 'Selected shift overlaps with another student on this slot' });
       }
 
-      // 2) Physical seat conflict check (exclude current student)
       if (physicalSeatNumber !== null) {
         const seatOccupants = await Student.findByBranchAndSeatNumberActive(seatDoc.branch_id, physicalSeatNumber);
         if (hasSlotConflict(seatOccupants, shift.start_hour, shift.duration_hours, student.id, shift.shift_blocks)) {
@@ -941,7 +946,5 @@ router.post(
     });
   })
 );
-
-
 
 module.exports = router;
