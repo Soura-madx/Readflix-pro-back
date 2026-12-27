@@ -1,6 +1,7 @@
 const express = require('express');
 const Payment = require('../models/Payment');
-const { pool } = require('../config/db');
+const { execute } = require('../config/db');
+const { toMySqlDateTime } = require('../utils/sql');
 const asyncHandler = require('../middleware/asyncHandler');
 const { requireTenantAuth, requirePermission } = require('../middleware/auth');
 
@@ -94,24 +95,24 @@ router.put(
     }
     if (join_date) {
       fields.push('join_date = ?');
-      values.push(new Date(join_date));
+      values.push(toMySqlDateTime(new Date(join_date)));
     }
     if (expiry_date) {
       fields.push('expiry_date = ?');
-      values.push(new Date(expiry_date));
+      values.push(toMySqlDateTime(new Date(expiry_date)));
     }
 
     if (!fields.length) {
       return res.status(400).json({ message: 'Nothing to update' });
     }
 
-    values.push(id, req.libraryId);
-    const [result] = await pool.query(
+    values.push(id, Number(req.libraryId));
+    const result = await execute(
       `UPDATE payments SET ${fields.join(', ')} WHERE id = ? AND library_id = ?`,
       values
     );
 
-    if (result.affectedRows === 0) {
+    if (!result || result.affectedRows === 0) {
       return res.status(404).json({ message: 'Payment record not found' });
     }
 
