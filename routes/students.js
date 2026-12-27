@@ -695,6 +695,253 @@ router.post(
 );
 
 
+// 1. Renew Membership (extends expiry_date, records payment & sends WA receipt)
+router.post(
+  '/:id/renew',
+  requirePermission('can_renew_fee'),
+  asyncHandler(async (req, res) => {
+    if (!isValidId(req.params.id)) {
+      return res.status(400).json({ message: 'Invalid student ID' });
+    }
+    const student = await Student.findByIdAndLibrary(req.params.id, req.libraryId);
+    if (!student) return res.status(404).json({ message: 'Student not found' });
+    if (student.status !== 'active') {
+      return res.status(400).json({ message: 'Only active students can be renewed' });
+    }
+
+    const {
+      months = 1,
+      amount = student.fee_amount || 0,
+      late_fee = 0,
+      payment_mode = 'Cash',
+      offer_label = '',
+      discount_amount = 0,
+    } = req.body;
+
+    const safeMonths = Math.max(1, Math.min(24, Math.floor(Number(months) || 1)));
+    const safeFee = Math.max(0, Number(amount) || 0);
+    const safeLate = Math.max(0, Number(late_fee) || 0);
+    const totalCollected = safeFee + safeLate;
+    const safeMode = sanitizeMode(payment_mode);
+    const cleanOffer = String(offer_label || '').trim().slice(0, 100);
+    const cleanDiscount = Math.max(0, Number(discount_amount) || 0);
+
+    // Agar current expiry future mein hai to wahi se extend karo, warna aaj se
+    const now = new Date();
+    const baseDate =
+      student.expiry_date && new Date(student.expiry_date) > now
+        ? new Date(student.expiry_date)
+        : now;
+    const nextExpiry = new Date(baseDate);
+    nextExpiry.setMonth(nextExpiry.getMonth() + safeMonths);
+
+    const updated = await Student.updateById(student.id, req.libraryId, {
+      plan_months: safeMonths,
+      expiry_date: nextExpiry,
+      is_demo: false,
+      last_reminded_date: '',
+    });
+
+    const noteParts = [];
+    if (cleanOffer) {
+      noteParts.push(
+        cleanDiscount > 0 ? `Offer: ${cleanOffer} (-₹${cleanDiscount})` : `Offer: ${cleanOffer}`
+      );
+    }
+    if (safeLate > 0) noteParts.push(`Late Fine: ₹${safeLate}`);
+
+    let receipt_no = '';
+    let receipt_sent = false;
+
+    if (totalCollected > 0) {
+      receipt_no = generateReceiptNo();
+      await Payment.create({
+        library_id: req.libraryId,
+        branch_id: updated.branch_id,
+        student_id: updated.id,
+        receipt_no,
+        student_name: updated.name,
+        student_phone: updated.phone,
+        seat_type: updated.seat_type,
+        seat_number: updated.seat_number,
+        join_date: updated.join_date,
+        expiry_date: updated.expiry_date,
+        type: 'renew',
+        amount: totalCollected,
+        late_fee: safeLate,
+        payment_mode: safeMode,
+        months: safeMonths,
+        note: noteParts.join(' · '),
+        collected_by: req.user.name,
+      });
+
+      receipt_sent = await trySendReceipt({
+        library: req.library,
+        branchId: updated.branch_id,
+        student: updated,
+        amount: safeFee,
+        lateFee: safeLate,
+        paymentMode: safeMode,
+        type: 'renew',
+        receiptNo: receipt_no,
+        months: safeMonths,
+        offerLabel: cleanOffer,
+        discountAmount: cleanDiscount,
+        shiftSummary: formatShiftSummary(updated),
+      });
+    }
+
+    let updatedSeat = null;
+    if (updated.seat_id) {
+      const seatDoc = await Seat.findById(updated.seat_id);
+      const allActive = await Student.findBySeatActive(updated.seat_id);
+      if (seatDoc) updatedSeat = buildSeatState(seatDoc, allActive);
+    }
+
+    res.json({
+      student: {
+        ...updated,
+        ...expiryInfo(updated.expiry_date),
+        shift_summary: formatShiftSummary(updated),
+      },
+      seat: updatedSeat,
+      receipt_sent,
+      receipt_no,
+    });
+  })
+);
+
+// 2. Change / Split Shift Timing (with slot conflict checks)
+router.post(
+  '/:id/change-shift',
+  requirePermission('can_assign_student'),
+  asyncHandler(async (req, res) => {
+    if (!isValidId(req.params.id)) {
+      return res.status(400).json({ message: 'Invalid student ID' });
+    }
+    const student = await Student.findByIdAndLibrary(req.params.id, req.libraryId);
+    if (!student) return res.status(404).json({ message: 'Student not found' });
+    if (student.status === 'vacated') {
+      return res.status(400).json({ message: 'Vacated student cannot change shift' });
+    }
+
+    const {
+      seat_type = student.seat_type || 'reserved',
+      seat_id = student.seat_id,
+      start_hour = student.start_hour,
+      duration_hours = student.duration_hours,
+      shift_blocks = null,
+      extra_amount = 0,
+      payment_mode = 'Cash',
+    } = req.body;
+
+    const shift = normalizeShiftBlocks(shift_blocks, start_hour, duration_hours);
+    const oldSeatId = student.seat_id;
+
+    let seatDoc = null;
+    let physicalSeatNumber = null;
+
+    if (seat_type === 'reserved') {
+      if (!seat_id || !isValidId(seat_id)) {
+        return res.status(400).json({ message: 'Valid reserved seat_id is required' });
+      }
+      seatDoc = await Seat.findByIdAndLibrary(seat_id, req.libraryId);
+      if (!seatDoc) return res.status(404).json({ message: 'Reserved seat not found' });
+
+      physicalSeatNumber = parsePhysicalSeatNumber(req.body, seatDoc);
+
+      // 1) Quota slot conflict check (exclude current student)
+      const quotaOccupants = await Student.findBySeatActive(seatDoc.id);
+      if (hasSlotConflict(quotaOccupants, shift.start_hour, shift.duration_hours, student.id, shift.shift_blocks)) {
+        return res.status(400).json({ message: 'Selected shift overlaps with another student on this slot' });
+      }
+
+      // 2) Physical seat conflict check (exclude current student)
+      if (physicalSeatNumber !== null) {
+        const seatOccupants = await Student.findByBranchAndSeatNumberActive(seatDoc.branch_id, physicalSeatNumber);
+        if (hasSlotConflict(seatOccupants, shift.start_hour, shift.duration_hours, student.id, shift.shift_blocks)) {
+          return res.status(400).json({
+            message: `Seat #${physicalSeatNumber} overlaps with another student in this time slot`,
+          });
+        }
+      }
+    }
+
+    const updated = await Student.updateById(student.id, req.libraryId, {
+      seat_type,
+      seat_id: seatDoc ? seatDoc.id : null,
+      seat_number: seat_type === 'reserved' ? physicalSeatNumber : null,
+      start_hour: shift.start_hour,
+      duration_hours: shift.duration_hours,
+      shift_blocks: shift.shift_blocks,
+    });
+
+    const extraNum = Math.max(0, Number(extra_amount) || 0);
+    const safeMode = sanitizeMode(payment_mode);
+    let receipt_no = '';
+    let receipt_sent = false;
+
+    if (extraNum > 0) {
+      receipt_no = generateReceiptNo();
+      await Payment.create({
+        library_id: req.libraryId,
+        branch_id: updated.branch_id,
+        student_id: updated.id,
+        receipt_no,
+        student_name: updated.name,
+        student_phone: updated.phone,
+        seat_type: updated.seat_type,
+        seat_number: updated.seat_number,
+        join_date: updated.join_date,
+        expiry_date: updated.expiry_date,
+        type: 'shift_extra',
+        amount: extraNum,
+        payment_mode: safeMode,
+        months: 1,
+        note: `Shift updated: ${formatShiftSummary(updated)}`,
+        collected_by: req.user.name,
+      });
+
+      receipt_sent = await trySendReceipt({
+        library: req.library,
+        branchId: updated.branch_id,
+        student: updated,
+        amount: extraNum,
+        paymentMode: safeMode,
+        type: 'shift_extra',
+        receiptNo: receipt_no,
+        shiftSummary: formatShiftSummary(updated),
+      });
+    }
+
+    let updatedSeat = null;
+    if (updated.seat_id) {
+      const sDoc = await Seat.findById(updated.seat_id);
+      const allActive = await Student.findBySeatActive(updated.seat_id);
+      if (sDoc) updatedSeat = buildSeatState(sDoc, allActive);
+    }
+
+    let oldSeat = null;
+    if (oldSeatId && String(oldSeatId) !== String(updated.seat_id)) {
+      const oDoc = await Seat.findById(oldSeatId);
+      const oActive = await Student.findBySeatActive(oldSeatId);
+      if (oDoc) oldSeat = buildSeatState(oDoc, oActive);
+    }
+
+    res.json({
+      student: {
+        ...updated,
+        ...expiryInfo(updated.expiry_date),
+        shift_summary: formatShiftSummary(updated),
+      },
+      seat: updatedSeat,
+      old_seat: oldSeat,
+      receipt_sent,
+      receipt_no,
+    });
+  })
+);
+
 
 
 module.exports = router;
