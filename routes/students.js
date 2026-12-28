@@ -1,4 +1,6 @@
+
 const express = require('express');
+const db = require('../config/db');
 const Student = require('../models/Student');
 const Seat = require('../models/Seat');
 const Branch = require('../models/Branch');
@@ -18,6 +20,58 @@ const VALID_MODES = ['Cash', 'UPI', 'Bank'];
 
 function sanitizeMode(mode) {
   return VALID_MODES.includes(mode) ? mode : 'Cash';
+}
+
+function buildPaymentParts(payment_splits, fallbackMode, totalAmount) {
+  const total = Math.max(0, Math.round(Number(totalAmount) || 0));
+  if (Array.isArray(payment_splits) && payment_splits.length > 0 && total > 0) {
+    const clean = payment_splits
+      .map((s) => ({
+        mode: sanitizeMode(s?.mode),
+        amount: Math.max(0, Math.round(Number(s?.amount) || 0)),
+      }))
+      .filter((s) => s.amount > 0);
+
+    const sum = clean.reduce((acc, s) => acc + s.amount, 0);
+    if (clean.length >= 2 && sum === total) {
+      return {
+        parts: clean,
+        receiptModeLabel: clean.map((s) => `${s.mode} ₹${s.amount}`).join(' + '),
+      };
+    }
+    throw Object.assign(
+      new Error(`Split payment must have at least 2 modes and total ₹${total} (got ₹${sum}).`),
+      { status: 400 }
+    );
+  }
+
+  const mode = sanitizeMode(fallbackMode);
+  return {
+    parts: [{ mode, amount: total }],
+    receiptModeLabel: mode,
+  };
+}
+
+async function createSplitPayments({
+  payment_splits,
+  fallbackMode,
+  totalAmount,
+  lateFee = 0,
+  receiptNo,
+  basePayload,
+}) {
+  const { parts, receiptModeLabel } = buildPaymentParts(payment_splits, fallbackMode, totalAmount);
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    await Payment.create({
+      ...basePayload,
+      receipt_no: parts.length > 1 ? `${receiptNo}-${i + 1}` : receiptNo,
+      amount: part.amount,
+      ...(lateFee > 0 || i === 0 ? { late_fee: i === 0 ? lateFee : 0 } : {}),
+      payment_mode: part.mode,
+    });
+  }
+  return receiptModeLabel;
 }
 
 function cleanPhone10(raw) {
@@ -179,6 +233,7 @@ router.post(
       offer_label = '',
       discount_amount = 0,
       payment_mode = 'Cash',
+      payment_splits = null,
       is_demo = false,
       admission_mode = 'paid', // 'paid' | 'pending'
       pending_days = 0,
@@ -205,6 +260,12 @@ router.post(
     const safeMode = sanitizeMode(payment_mode);
     const cleanOffer = String(offer_label || '').trim().slice(0, 100);
     const cleanDiscount = Math.max(0, Number(discount_amount) || 0);
+    const totalCollected = safeFee + safeRegFee;
+
+    // Validate split payment before creating student
+    if (!isPending && totalCollected > 0 && Array.isArray(payment_splits) && payment_splits.length > 0) {
+      buildPaymentParts(payment_splits, safeMode, totalCollected);
+    }
 
     let branchId = branch_id && isValidId(branch_id) ? String(branch_id) : null;
     let seatDoc = null;
@@ -221,13 +282,11 @@ router.post(
       branchId = seatDoc.branch_id;
       physicalSeatNumber = parsePhysicalSeatNumber(req.body, seatDoc);
 
-      // 1) Quota lock check (seat_id)
       const quotaOccupants = await Student.findBySeatActive(seatDoc.id);
       if (hasSlotConflict(quotaOccupants, shift.start_hour, shift.duration_hours, null, shift.shift_blocks)) {
         return res.status(400).json({ message: 'Selected reserved quota slot overlaps with an existing student' });
       }
 
-      // 2) Physical seat number conflict check (e.g. Seat #39)
       if (physicalSeatNumber !== null) {
         const seatOccupants = await Student.findByBranchAndSeatNumberActive(branchId, physicalSeatNumber);
         if (hasSlotConflict(seatOccupants, shift.start_hour, shift.duration_hours, null, shift.shift_blocks)) {
@@ -274,7 +333,6 @@ router.post(
 
     let receipt_no = '';
     let receipt_sent = false;
-    const totalCollected = safeFee + safeRegFee;
 
     if (!isPending && totalCollected > 0) {
       const noteParts = [];
@@ -287,23 +345,26 @@ router.post(
       if (is_demo) noteParts.push('Demo');
 
       receipt_no = generateReceiptNo();
-      await Payment.create({
-        library_id: req.libraryId,
-        branch_id: branchId,
-        student_id: student.id,
-        receipt_no,
-        student_name: student.name,
-        student_phone: student.phone,
-        seat_type,
-        seat_number: student.seat_number,
-        join_date: student.join_date,
-        expiry_date: student.expiry_date,
-        type: 'join',
-        amount: totalCollected,
-        payment_mode: safeMode,
-        months: safeMonths,
-        note: noteParts.join(' · '),
-        collected_by: req.user.name,
+      const receiptModeLabel = await createSplitPayments({
+        payment_splits,
+        fallbackMode: safeMode,
+        totalAmount: totalCollected,
+        receiptNo: receipt_no,
+        basePayload: {
+          library_id: req.libraryId,
+          branch_id: branchId,
+          student_id: student.id,
+          student_name: student.name,
+          student_phone: student.phone,
+          seat_type,
+          seat_number: student.seat_number,
+          join_date: student.join_date,
+          expiry_date: student.expiry_date,
+          type: 'join',
+          months: safeMonths,
+          note: noteParts.join(' · '),
+          collected_by: req.user.name,
+        },
       });
 
       receipt_sent = await trySendReceipt({
@@ -311,7 +372,7 @@ router.post(
         branchId,
         student,
         amount: totalCollected,
-        paymentMode: safeMode,
+        paymentMode: receiptModeLabel,
         type: 'join',
         receiptNo: receipt_no,
         months: safeMonths,
@@ -364,6 +425,7 @@ router.post(
       offer_label = '',
       discount_amount = 0,
       payment_mode = 'Cash',
+      payment_splits = null,
       expiry_date,
     } = req.body;
 
@@ -372,6 +434,10 @@ router.post(
     const safeRegFee = Math.max(0, Number(registration_fee) || 0);
     const totalCollected = safeFee + safeRegFee;
     const safeMode = sanitizeMode(payment_mode);
+
+    if (totalCollected > 0 && Array.isArray(payment_splits) && payment_splits.length > 0) {
+      buildPaymentParts(payment_splits, safeMode, totalCollected);
+    }
 
     let nextExpiry = expiry_date ? new Date(expiry_date) : new Date(student.join_date);
     if (!expiry_date) {
@@ -399,24 +465,28 @@ router.post(
     if (safeRegFee > 0) noteParts.push(`Reg Fee: ₹${safeRegFee}`);
 
     const receipt_no = generateReceiptNo();
+    let receiptModeLabel = safeMode;
     if (totalCollected > 0) {
-      await Payment.create({
-        library_id: req.libraryId,
-        branch_id: updated.branch_id,
-        student_id: updated.id,
-        receipt_no,
-        student_name: updated.name,
-        student_phone: updated.phone,
-        seat_type: updated.seat_type,
-        seat_number: updated.seat_number,
-        join_date: updated.join_date,
-        expiry_date: updated.expiry_date,
-        type: 'join',
-        amount: totalCollected,
-        payment_mode: safeMode,
-        months: safeMonths,
-        note: noteParts.join(' · '),
-        collected_by: req.user.name,
+      receiptModeLabel = await createSplitPayments({
+        payment_splits,
+        fallbackMode: safeMode,
+        totalAmount: totalCollected,
+        receiptNo: receipt_no,
+        basePayload: {
+          library_id: req.libraryId,
+          branch_id: updated.branch_id,
+          student_id: updated.id,
+          student_name: updated.name,
+          student_phone: updated.phone,
+          seat_type: updated.seat_type,
+          seat_number: updated.seat_number,
+          join_date: updated.join_date,
+          expiry_date: updated.expiry_date,
+          type: 'join',
+          months: safeMonths,
+          note: noteParts.join(' · '),
+          collected_by: req.user.name,
+        },
       });
     }
 
@@ -425,7 +495,7 @@ router.post(
       branchId: updated.branch_id,
       student: updated,
       amount: totalCollected,
-      paymentMode: safeMode,
+      paymentMode: receiptModeLabel,
       type: 'join',
       receiptNo: receipt_no,
       months: safeMonths,
@@ -531,7 +601,7 @@ router.post(
   })
 );
 
-// Reopen = FRESH New Admission (supports paid or pending, split shift_blocks, seat_id quota lock + physical seat_number)
+// Reopen = FRESH New Admission (supports paid or pending, split shift_blocks, split payments)
 router.post(
   '/:id/reopen',
   requirePermission('can_reopen_student'),
@@ -562,6 +632,7 @@ router.post(
       offer_label = '',
       discount_amount = 0,
       payment_mode = 'Cash',
+      payment_splits = null,
       admission_mode = 'paid', // 'paid' | 'pending'
       pending_days = 0,
       join_date,
@@ -574,7 +645,12 @@ router.post(
     const safeMonths = Math.max(1, Math.min(24, Math.floor(Number(plan_months) || 1)));
     const safeFee = Math.max(0, Number(fee_amount) || 0);
     const safeRegFee = Math.max(0, Number(registration_fee) || 0);
+    const totalCollected = safeFee + safeRegFee;
     const safeMode = sanitizeMode(payment_mode);
+
+    if (!isPending && totalCollected > 0 && Array.isArray(payment_splits) && payment_splits.length > 0) {
+      buildPaymentParts(payment_splits, safeMode, totalCollected);
+    }
 
     let seatDoc = null;
     let physicalSeatNumber = null;
@@ -591,13 +667,11 @@ router.post(
       targetBranchId = seatDoc.branch_id;
       physicalSeatNumber = parsePhysicalSeatNumber(req.body, seatDoc);
 
-      // 1) Quota lock check (seat_id)
       const quotaOccupants = await Student.findBySeatActive(seatDoc.id);
       if (hasSlotConflict(quotaOccupants, shift.start_hour, shift.duration_hours, student.id, shift.shift_blocks)) {
         return res.status(400).json({ message: 'Selected reserved quota slot is already occupied' });
       }
 
-      // 2) Physical seat number conflict check (e.g. Seat #39)
       if (physicalSeatNumber !== null) {
         const seatOccupants = await Student.findByBranchAndSeatNumberActive(targetBranchId, physicalSeatNumber);
         if (hasSlotConflict(seatOccupants, shift.start_hour, shift.duration_hours, student.id, shift.shift_blocks)) {
@@ -639,7 +713,6 @@ router.post(
 
     let receipt_no = '';
     let receipt_sent = false;
-    const totalCollected = safeFee + safeRegFee;
 
     if (!isPending && totalCollected > 0) {
       receipt_no = generateReceiptNo();
@@ -653,23 +726,26 @@ router.post(
       }
       if (safeRegFee > 0) noteParts.push(`Reg Fee: ₹${safeRegFee}`);
 
-      await Payment.create({
-        library_id: req.libraryId,
-        branch_id: targetBranchId,
-        student_id: updated.id,
-        receipt_no,
-        student_name: updated.name,
-        student_phone: updated.phone,
-        seat_type,
-        seat_number: updated.seat_number,
-        join_date: updated.join_date,
-        expiry_date: updated.expiry_date,
-        type: 'reopen',
-        amount: totalCollected,
-        payment_mode: safeMode,
-        months: safeMonths,
-        note: noteParts.join(' · '),
-        collected_by: req.user.name,
+      const receiptModeLabel = await createSplitPayments({
+        payment_splits,
+        fallbackMode: safeMode,
+        totalAmount: totalCollected,
+        receiptNo: receipt_no,
+        basePayload: {
+          library_id: req.libraryId,
+          branch_id: targetBranchId,
+          student_id: updated.id,
+          student_name: updated.name,
+          student_phone: updated.phone,
+          seat_type,
+          seat_number: updated.seat_number,
+          join_date: updated.join_date,
+          expiry_date: updated.expiry_date,
+          type: 'reopen',
+          months: safeMonths,
+          note: noteParts.join(' · '),
+          collected_by: req.user.name,
+        },
       });
 
       receipt_sent = await trySendReceipt({
@@ -677,7 +753,7 @@ router.post(
         branchId: targetBranchId,
         student: updated,
         amount: totalCollected,
-        paymentMode: safeMode,
+        paymentMode: receiptModeLabel,
         type: 'reopen',
         receiptNo: receipt_no,
         months: safeMonths,
@@ -699,15 +775,14 @@ router.post(
   })
 );
 
-
-
-
-
-// Renew Membership (extends expiry_date, records payment & sends WA receipt)
+// Renew Membership (Owner only — extends expiry_date, records split/single payment & sends WA receipt)
 router.post(
   '/:id/renew',
   requirePermission('can_renew_fee'),
   asyncHandler(async (req, res) => {
+    if (req.user.role !== 'owner') {
+      return res.status(403).json({ message: 'Only the owner can renew memberships.' });
+    }
     if (!isValidId(req.params.id)) {
       return res.status(400).json({ message: 'Invalid student ID' });
     }
@@ -722,6 +797,7 @@ router.post(
       amount = student.fee_amount || 0,
       late_fee = 0,
       payment_mode = 'Cash',
+      payment_splits = null,
       offer_label = '',
       discount_amount = 0,
     } = req.body;
@@ -733,6 +809,10 @@ router.post(
     const safeMode = sanitizeMode(payment_mode);
     const cleanOffer = String(offer_label || '').trim().slice(0, 100);
     const cleanDiscount = Math.max(0, Number(discount_amount) || 0);
+
+    if (totalCollected > 0 && Array.isArray(payment_splits) && payment_splits.length > 0) {
+      buildPaymentParts(payment_splits, safeMode, totalCollected);
+    }
 
     const now = new Date();
     const baseDate =
@@ -762,24 +842,27 @@ router.post(
 
     if (totalCollected > 0) {
       receipt_no = generateReceiptNo();
-      await Payment.create({
-        library_id: req.libraryId,
-        branch_id: updated.branch_id,
-        student_id: updated.id,
-        receipt_no,
-        student_name: updated.name,
-        student_phone: updated.phone,
-        seat_type: updated.seat_type,
-        seat_number: updated.seat_number,
-        join_date: updated.join_date,
-        expiry_date: updated.expiry_date,
-        type: 'renew',
-        amount: totalCollected,
-        late_fee: safeLate,
-        payment_mode: safeMode,
-        months: safeMonths,
-        note: noteParts.join(' · '),
-        collected_by: req.user.name,
+      const receiptModeLabel = await createSplitPayments({
+        payment_splits,
+        fallbackMode: safeMode,
+        totalAmount: totalCollected,
+        lateFee: safeLate,
+        receiptNo: receipt_no,
+        basePayload: {
+          library_id: req.libraryId,
+          branch_id: updated.branch_id,
+          student_id: updated.id,
+          student_name: updated.name,
+          student_phone: updated.phone,
+          seat_type: updated.seat_type,
+          seat_number: updated.seat_number,
+          join_date: updated.join_date,
+          expiry_date: updated.expiry_date,
+          type: 'renew',
+          months: safeMonths,
+          note: noteParts.join(' · '),
+          collected_by: req.user.name,
+        },
       });
 
       receipt_sent = await trySendReceipt({
@@ -788,7 +871,7 @@ router.post(
         student: updated,
         amount: safeFee,
         lateFee: safeLate,
-        paymentMode: safeMode,
+        paymentMode: receiptModeLabel,
         type: 'renew',
         receiptNo: receipt_no,
         months: safeMonths,
@@ -947,4 +1030,40 @@ router.post(
   })
 );
 
+// Permanent delete student & their payment records (Owner only)
+router.delete(
+  '/:id',
+  asyncHandler(async (req, res) => {
+    if (req.user.role !== 'owner') {
+      return res.status(403).json({ message: 'Only the owner can permanently delete a student.' });
+    }
+    if (!isValidId(req.params.id)) {
+      return res.status(400).json({ message: 'Invalid student ID' });
+    }
+    const student = await Student.findByIdAndLibrary(req.params.id, req.libraryId);
+    if (!student) return res.status(404).json({ message: 'Student not found' });
+
+    const oldSeatId = student.seat_id;
+
+    await db.execute(
+      'DELETE FROM payments WHERE student_id = ? AND library_id = ?',
+      [student.id, req.libraryId]
+    );
+    await db.execute(
+      'DELETE FROM students WHERE id = ? AND library_id = ?',
+      [student.id, req.libraryId]
+    );
+
+    let updatedSeat = null;
+    if (oldSeatId) {
+      const seatDoc = await Seat.findById(oldSeatId);
+      const allActive = await Student.findBySeatActive(oldSeatId);
+      if (seatDoc) updatedSeat = buildSeatState(seatDoc, allActive);
+    }
+
+    res.json({ ok: true, message: 'Student permanently deleted.', seat: updatedSeat });
+  })
+);
+
 module.exports = router;
+
