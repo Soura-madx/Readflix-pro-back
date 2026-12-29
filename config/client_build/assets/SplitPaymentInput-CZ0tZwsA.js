@@ -1,4 +1,4 @@
-import{c as x,j as e}from"./index-CJqcbbiR.js";import{b as d}from"./Navbar-D-Xd5Bh2.js";/**
+import{c as x,j as e}from"./index-N5bqpbyx.js";import{b as d}from"./Navbar-BnEJGSHh.js";/**
  * @license lucide-react v0.460.0 - ISC
  *
  * This source code is licensed under the ISC license.

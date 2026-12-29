@@ -1,4 +1,4 @@
-import{c as u,j as s}from"./index-CJqcbbiR.js";import{C as m}from"./StudentDetailModal-DDfVctvX.js";/**
+import{c as u,j as s}from"./index-N5bqpbyx.js";import{C as m}from"./StudentDetailModal-h2f1EWyo.js";/**
  * @license lucide-react v0.460.0 - ISC
  *
  * This source code is licensed under the ISC license.
