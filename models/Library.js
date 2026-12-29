@@ -62,6 +62,22 @@ function normalizeOffers(raw) {
   }));
 }
 
+function sanitizePaymentQr(raw) {
+  const str = String(raw || '').trim();
+  if (!str) return '';
+  if (!/^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=\s]+$/i.test(str)) {
+    throw Object.assign(new Error('Invalid QR image format. Please upload PNG, JPG, or WEBP.'), {
+      status: 400,
+    });
+  }
+  if (str.length > 600000) {
+    throw Object.assign(new Error('QR image is too large. Please upload an image under 400 KB.'), {
+      status: 400,
+    });
+  }
+  return str;
+}
+
 function normalize(row, { includePassword = false } = {}) {
   if (!row) return null;
   const bType = ['library', 'hostel', 'coaching'].includes(row.business_type)
@@ -78,6 +94,7 @@ function normalize(row, { includePassword = false } = {}) {
     business_types: normalizeBusinessTypes(row.business_types, bType),
     features: normalizeFeatures(row.features),
     upi_id: row.upi_id || '',
+    payment_qr: row.payment_qr || '',
     registration_fee: Number(row.registration_fee ?? 0),
     demo_enabled: Boolean(row.demo_enabled),
     demo_days: Number(row.demo_days ?? 2),
@@ -165,15 +182,16 @@ const Library = {
     const features = normalizeFeatures(data.features || DEFAULT_FEATURES);
     const slotPlans = data.slot_plans ? normalizeSlotPlans(data.slot_plans) : DEFAULT_SLOT_PLANS;
     const offers = data.offers ? normalizeOffers(data.offers) : DEFAULT_OFFERS;
+    const paymentQr = data.payment_qr ? sanitizePaymentQr(data.payment_qr) : '';
 
     const sql = `
       INSERT INTO libraries (
         name, owner_name, phone, email, password_hash, is_active,
         business_type, business_types, features,
-        upi_id, registration_fee, demo_enabled, demo_days,
+        upi_id, payment_qr, registration_fee, demo_enabled, demo_days,
         late_fee_grace_days, late_fee_amount, auto_receipt_wa,
         reminder_time, last_auto_reminder_date, slot_plans, offers
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `;
     const params = [
       String(data.name || '').trim(),
@@ -186,6 +204,7 @@ const Library = {
       toJson(bTypes, DEFAULT_BUSINESS_TYPES),
       toJson(features, DEFAULT_FEATURES),
       String(data.upi_id || '').trim(),
+      paymentQr,
       Number(data.registration_fee ?? 0),
       data.demo_enabled === false ? 0 : 1,
       Math.min(30, Math.max(1, Number(data.demo_days ?? 2) || 2)),
@@ -235,6 +254,7 @@ const Library = {
     }
 
     if (patch.upi_id !== undefined) push('upi_id', String(patch.upi_id).trim());
+    if (patch.payment_qr !== undefined) push('payment_qr', sanitizePaymentQr(patch.payment_qr));
     if (patch.registration_fee !== undefined) {
       push('registration_fee', Math.max(0, Number(patch.registration_fee) || 0));
     }

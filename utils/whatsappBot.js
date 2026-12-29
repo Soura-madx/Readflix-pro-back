@@ -29,6 +29,20 @@ function getSessionObj(libraryId) {
   return sessions.get(key);
 }
 
+function dataUrlToBuffer(dataUrl) {
+  if (!dataUrl || typeof dataUrl !== 'string') return null;
+  const m = dataUrl.match(/^data:(image\/(?:png|jpeg|jpg|webp));base64,(.+)$/i);
+  if (!m) return null;
+  try {
+    return {
+      mimetype: m[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : m[1].toLowerCase(),
+      buffer: Buffer.from(m[2], 'base64'),
+    };
+  } catch {
+    return null;
+  }
+}
+
 async function useMySqlAuthState(libraryId) {
   const writeData = async (data, key) => {
     const str = JSON.stringify(data, BufferJSON.replacer);
@@ -203,7 +217,7 @@ function getWhatsAppStatus(libraryId) {
   return { status: s.status, qr: s.qr, phone: s.phone, error: s.error };
 }
 
-async function sendWhatsAppMessage(libraryId, phone10, text) {
+async function sendWhatsAppMessage(libraryId, phone10, text, imageDataUrl = null) {
   const s = getSessionObj(libraryId);
   if (!s.sock || s.status !== 'connected') {
     return { sent: false, reason: 'WhatsApp not connected' };
@@ -212,7 +226,17 @@ async function sendWhatsAppMessage(libraryId, phone10, text) {
   if (clean.length !== 10) return { sent: false, reason: 'Invalid phone number' };
 
   try {
-    await s.sock.sendMessage(`91${clean}@s.whatsapp.net`, { text });
+    const jid = `91${clean}@s.whatsapp.net`;
+    const img = dataUrlToBuffer(imageDataUrl);
+    if (img) {
+      await s.sock.sendMessage(jid, {
+        image: img.buffer,
+        mimetype: img.mimetype,
+        caption: text,
+      });
+    } else {
+      await s.sock.sendMessage(jid, { text });
+    }
     return { sent: true };
   } catch (err) {
     console.error(`[WA:${libraryId}] SEND ERROR -> 91${clean}:`, err?.data || err?.output || err);
@@ -222,9 +246,16 @@ async function sendWhatsAppMessage(libraryId, phone10, text) {
 
 async function sendBulkWhatsAppMessages(libraryId, items) {
   const results = { total: items.length, sent: 0, failed: 0, details: [] };
+  let defaultQr = null;
+  try {
+    const lib = await Library.findById(libraryId);
+    if (lib?.payment_qr) defaultQr = lib.payment_qr;
+  } catch {}
+
   for (let i = 0; i < items.length; i++) {
     const item = items[i];
-    const r = await sendWhatsAppMessage(libraryId, item.phone, item.text);
+    const qrImg = item.image !== undefined ? item.image : defaultQr;
+    const r = await sendWhatsAppMessage(libraryId, item.phone, item.text, qrImg);
     if (r.sent) results.sent += 1;
     else results.failed += 1;
     results.details.push({ name: item.name, phone: item.phone, ...r });

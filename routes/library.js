@@ -21,6 +21,7 @@ router.put(
     const allowed = [
       'name',
       'upi_id',
+      'payment_qr',
       'registration_fee',
       'demo_enabled',
       'demo_days',
