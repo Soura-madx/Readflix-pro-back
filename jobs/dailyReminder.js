@@ -112,7 +112,12 @@ async function runRemindersForLibrary(
         daysLeft: d,
       });
 
-      const res = await sendWhatsAppMessage(library._id, s.phone, text);
+      const res = await sendWhatsAppMessage(
+  library._id,
+  s.phone,
+  text,
+  library.payment_qr || null
+);
       if (res.sent) {
         await Student.updateLastReminded(s.id, todayStr);
         sent++;
