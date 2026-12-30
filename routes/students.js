@@ -1,4 +1,3 @@
-
 const express = require('express');
 const db = require('../config/db');
 const Student = require('../models/Student');
@@ -800,6 +799,8 @@ router.post(
       payment_splits = null,
       offer_label = '',
       discount_amount = 0,
+      join_date = null,
+      expiry_date = null,
     } = req.body;
 
     const safeMonths = Math.max(1, Math.min(24, Math.floor(Number(months) || 1)));
@@ -815,12 +816,23 @@ router.post(
     }
 
     const now = new Date();
+    const customStart = join_date ? new Date(join_date) : null;
+    const customExpiry = expiry_date ? new Date(expiry_date) : null;
+
     const baseDate =
-      student.expiry_date && new Date(student.expiry_date) > now
+      customStart && !Number.isNaN(customStart.getTime())
+        ? customStart
+        : student.expiry_date && new Date(student.expiry_date) > now
         ? new Date(student.expiry_date)
         : now;
-    const nextExpiry = new Date(baseDate);
-    nextExpiry.setMonth(nextExpiry.getMonth() + safeMonths);
+
+    let nextExpiry;
+    if (customExpiry && !Number.isNaN(customExpiry.getTime())) {
+      nextExpiry = customExpiry;
+    } else {
+      nextExpiry = new Date(baseDate);
+      nextExpiry.setMonth(nextExpiry.getMonth() + safeMonths);
+    }
 
     const updated = await Student.updateById(student.id, req.libraryId, {
       plan_months: safeMonths,
@@ -856,7 +868,7 @@ router.post(
           student_phone: updated.phone,
           seat_type: updated.seat_type,
           seat_number: updated.seat_number,
-          join_date: updated.join_date,
+          join_date: baseDate,
           expiry_date: updated.expiry_date,
           type: 'renew',
           months: safeMonths,
@@ -1066,4 +1078,3 @@ router.delete(
 );
 
 module.exports = router;
-
