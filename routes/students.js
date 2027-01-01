@@ -774,14 +774,12 @@ router.post(
   })
 );
 
-// Renew Membership (Owner only — extends expiry_date, records split/single payment & sends WA receipt)
+// Renew Membership (Owner -> active + paid; Staff -> moves to pending for Owner approval)
 router.post(
   '/:id/renew',
   requirePermission('can_renew_fee'),
   asyncHandler(async (req, res) => {
-    if (req.user.role !== 'owner') {
-      return res.status(403).json({ message: 'Only the owner can renew memberships.' });
-    }
+    const isOwner = req.user.role === 'owner';
     if (!isValidId(req.params.id)) {
       return res.status(400).json({ message: 'Invalid student ID' });
     }
@@ -811,7 +809,7 @@ router.post(
     const cleanOffer = String(offer_label || '').trim().slice(0, 100);
     const cleanDiscount = Math.max(0, Number(discount_amount) || 0);
 
-    if (totalCollected > 0 && Array.isArray(payment_splits) && payment_splits.length > 0) {
+    if (isOwner && totalCollected > 0 && Array.isArray(payment_splits) && payment_splits.length > 0) {
       buildPaymentParts(payment_splits, safeMode, totalCollected);
     }
 
@@ -836,9 +834,17 @@ router.post(
 
     const updated = await Student.updateById(student.id, req.libraryId, {
       plan_months: safeMonths,
+      fee_amount: safeFee,
       expiry_date: nextExpiry,
       is_demo: false,
       last_reminded_date: '',
+      ...(!isOwner
+        ? {
+            status: 'pending',
+            payment_status: 'pending',
+            pending_started_at: baseDate,
+          }
+        : {}),
     });
 
     const noteParts = [];
@@ -852,7 +858,7 @@ router.post(
     let receipt_no = '';
     let receipt_sent = false;
 
-    if (totalCollected > 0) {
+    if (isOwner && totalCollected > 0) {
       receipt_no = generateReceiptNo();
       const receiptModeLabel = await createSplitPayments({
         payment_splits,
